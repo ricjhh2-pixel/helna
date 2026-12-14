@@ -1,56 +1,60 @@
-name: build-iroh-arm64
-
-on:
-  workflow_dispatch:
-  push:
+name: Build libiroh Android
+on: workflow_dispatch
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Tulis source
+      - name: Tulis kode jembatan
         run: |
-          mkdir -p tesiroh/src
-          cat > tesiroh/Cargo.toml <<'EOF_CARGO'
+          mkdir -p src
+          cat > Cargo.toml <<'TOML'
           [package]
-          name = "tesiroh"
+          name = "mpiroh"
           version = "0.1.0"
-          edition = "2024"
+          edition = "2021"
 
           [lib]
           crate-type = ["cdylib"]
 
           [dependencies]
-          iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "portmapper"] }
-          tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-          blake3 = "1"
-          bytes = "1"
+          iroh = "1"
+          tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+          sha2 = "0.10"
 
           [profile.release]
-          opt-level = "s"
           lto = true
           strip = true
-          EOF_CARGO
-          cat > tesiroh/src/lib.rs <<'EOF_RUST'
-          use std::collections::{HashMap, VecDeque};
-          use std::sync::atomic::{AtomicU64, Ordering};
+          TOML
+          cat > src/lib.rs <<'RUST'
+          // Jembatan iroh untuk Multiplayer Mod: terowongan TCP Terraria lewat QUIC.
+          use std::collections::VecDeque;
+          use std::ffi::{c_char, CStr};
+          use std::io::{Read, Write};
+          use std::net::{Ipv4Addr, TcpListener as StdListener};
           use std::sync::{Mutex, OnceLock};
-          use std::time::{Duration, Instant};
+          use std::time::Duration;
 
-          use bytes::Bytes;
-          use iroh::{
-              Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey, defaults::prod::default_ap_relay,
-              dns::DnsResolver, endpoint::Connection, endpoint::presets,
-          };
+          use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+          use iroh::{Endpoint, EndpointId, SecretKey};
+          use sha2::{Digest, Sha256};
+          use tokio::net::{TcpListener, TcpStream};
           use tokio::runtime::Runtime;
-          use tokio::time::{interval, sleep, timeout};
+          use tokio::task::AbortHandle;
 
-          const ALPN: &[u8] = b"mp-tes-iroh/1";
+          const ALPN: &[u8] = b"multiplayermod/1";
+          // tanpa huruf/angka yang gampang ketukar (g i l o q, 0 1 5 9)
+          const HURUF: &[u8] = b"abcdefhjkmnprstuvwxyz234678";
+          const PANJANG: usize = 12;
 
           static RT: OnceLock<Runtime> = OnceLock::new();
-          static STATUS: Mutex<String> = Mutex::new(String::new());
-          // naik setiap start/stop, supaya tugas lama berhenti
-          static GEN: AtomicU64 = AtomicU64::new(0);
+          static PESAN: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+          static TUGAS: Mutex<Vec<AbortHandle>> = Mutex::new(Vec::new());
+          static ENDPOINT: Mutex<Vec<Endpoint>> = Mutex::new(Vec::new());
+          static KONEKSI: Mutex<Option<Connection>> = Mutex::new(None);
+          static TUJUAN: Mutex<Option<EndpointId>> = Mutex::new(None);
+          static KODE_HOST: Mutex<Option<String>> = Mutex::new(None);
+          static PINTU: Mutex<bool> = Mutex::new(false);
 
           fn rt() -> &'static Runtime {
               RT.get_or_init(|| {
@@ -58,173 +62,265 @@ jobs:
                       .worker_threads(2)
                       .enable_all()
                       .build()
-                      .expect("runtime")
+                      .expect("tokio runtime")
               })
           }
 
-          fn lapor(generasi: u64, teks: String) {
-              if GEN.load(Ordering::SeqCst) != generasi {
-                  return;
-              }
-              if let Ok(mut s) = STATUS.lock() {
-                  *s = teks;
+          fn kabar(s: String) {
+              let mut q = PESAN.lock().unwrap();
+              if q.len() < 100 {
+                  q.push_back(s);
               }
           }
 
-          fn kunci(kode: &str) -> SecretKey {
-              SecretKey::from_bytes(&blake3::derive_key("mp-tes-iroh v1", kode.as_bytes()))
+          fn acak(buf: &mut [u8]) -> std::io::Result<()> {
+              std::fs::File::open("/dev/urandom")?.read_exact(buf)
           }
 
-          async fn buka(kunci_host: Option<SecretKey>) -> Result<Endpoint, String> {
-              // Android: library yang dimuat manual tidak bisa membaca DNS sistem
-              let dns = DnsResolver::with_nameserver("8.8.8.8:53".parse().expect("dns"));
-              let mut b = Endpoint::builder(presets::Minimal)
+          fn kode_sah(k: &str) -> bool {
+              k.len() == PANJANG && k.bytes().all(|c| HURUF.contains(&c))
+          }
+
+          fn kunci_dari_kode(kode: &str) -> [u8; 32] {
+              Sha256::digest(format!("multiplayermod-iroh-v1:{kode}").as_bytes()).into()
+          }
+
+          // kode host disimpan supaya tetap sama tiap kali main
+          fn kode_tersimpan(berkas: &str) -> std::io::Result<String> {
+              if let Ok(isi) = std::fs::read_to_string(berkas) {
+                  if kode_sah(isi.trim()) {
+                      return Ok(isi.trim().to_string());
+                  }
+              }
+              let mut b = [0u8; PANJANG];
+              acak(&mut b)?;
+              let kode: String = b.iter().map(|x| HURUF[*x as usize % HURUF.len()] as char).collect();
+              if let Err(e) = std::fs::write(berkas, &kode) {
+                  kabar(format!("LOG could not save code: {e}"));
+              }
+              Ok(kode)
+          }
+
+          // identitas HP yang join, dipakai host untuk ban
+          fn kunci_perangkat(berkas: &str) -> std::io::Result<[u8; 32]> {
+              if let Ok(isi) = std::fs::read(berkas) {
+                  if let Ok(k) = <[u8; 32]>::try_from(isi.as_slice()) {
+                      return Ok(k);
+                  }
+              }
+              let mut k = [0u8; 32];
+              acak(&mut k)?;
+              if let Ok(mut f) = std::fs::File::create(berkas) {
+                  if let Err(e) = f.write_all(&k) {
+                      kabar(format!("LOG could not save key: {e}"));
+                  }
+              }
+              Ok(k)
+          }
+
+          async fn buka(kunci: [u8; 32]) -> Option<Endpoint> {
+              let hasil = Endpoint::builder(presets::N0)
+                  .secret_key(SecretKey::from_bytes(&kunci))
                   .alpns(vec![ALPN.to_vec()])
-                  .relay_mode(RelayMode::Custom(RelayMap::from(default_ap_relay())))
-                  .dns_resolver(dns);
-              if let Some(k) = kunci_host {
-                  b = b.secret_key(k);
-              }
-              let ep = b.bind().await.map_err(|e| format!("bind failed: {e:#}"))?;
-              timeout(Duration::from_secs(30), ep.online())
-                  .await
-                  .map_err(|_| "cannot reach Singapore relay".to_string())?;
-              Ok(ep)
-          }
-
-          fn jalur(conn: &Connection) -> String {
-              let paths = conn.paths();
-              for p in paths.iter() {
-                  if p.is_selected() {
-                      let nama = if p.is_ip() { "DIRECT" } else { "RELAY" };
-                      return format!("{nama} (path {} ms)", p.rtt().as_millis());
+                  .bind()
+                  .await;
+              match hasil {
+                  Ok(ep) => {
+                      ENDPOINT.lock().unwrap().push(ep.clone());
+                      if tokio::time::timeout(Duration::from_secs(30), ep.online()).await.is_err() {
+                          kabar("INFO iroh relay not reachable yet, check your internet".into());
+                      }
+                      Some(ep)
+                  }
+                  Err(e) => {
+                      kabar(format!("ERROR could not start iroh: {e}"));
+                      None
                   }
               }
-              "path unknown".to_string()
           }
 
-          async fn layani(conn: Connection, generasi: u64) {
-              let mut tik = interval(Duration::from_secs(1));
-              loop {
-                  if GEN.load(Ordering::SeqCst) != generasi {
-                      conn.close(0u32.into(), b"stop");
+          async fn pipa(game: TcpStream, mut kirim: SendStream, mut terima: RecvStream) {
+              let (mut baca, mut tulis) = game.into_split();
+              let naik = async {
+                  let r = tokio::io::copy(&mut baca, &mut kirim).await;
+                  let _ = kirim.finish();
+                  r
+              };
+              let turun = tokio::io::copy(&mut terima, &mut tulis);
+              tokio::select! {
+                  r = naik => kabar(format!("LOG closed by game side: {r:?}")),
+                  r = turun => kabar(format!("LOG closed by other side: {r:?}")),
+              }
+          }
+
+          async fn layani_teman(conn: Connection, port: u16) -> Result<(), String> {
+              let (kirim, mut terima) = conn.accept_bi().await.map_err(|e| e.to_string())?;
+              let mut tanda = [0u8; 1];
+              terima.read_exact(&mut tanda).await.map_err(|e| e.to_string())?;
+              let game = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.map_err(|e| e.to_string())?;
+              let _ = game.set_nodelay(true);
+              let lokal = game.local_addr().map_err(|e| e.to_string())?.port();
+              kabar(format!("PEER {lokal} {}", conn.remote_id()));
+              pipa(game, kirim, terima).await;
+              conn.close(0u32.into(), b"bye");
+              Ok(())
+          }
+
+          async fn sambung_host(ep: Endpoint, game: TcpStream) {
+              let Some(tujuan) = *TUJUAN.lock().unwrap() else { return };
+              let _ = game.set_nodelay(true);
+              for coba in 1..=3 {
+                  match tokio::time::timeout(Duration::from_secs(20), ep.connect(tujuan, ALPN)).await {
+                      Ok(Ok(conn)) => {
+                          let aliran = conn.open_bi().await;
+                          let Ok((mut kirim, terima)) = aliran else {
+                              kabar("LOG open stream failed".into());
+                              continue;
+                          };
+                          if kirim.write_all(&[1u8]).await.is_err() {
+                              continue;
+                          }
+                          *KONEKSI.lock().unwrap() = Some(conn.clone());
+                          kabar("INFO iroh connected.".into());
+                          pipa(game, kirim, terima).await;
+                          conn.close(0u32.into(), b"bye");
+                          return;
+                      }
+                      Ok(Err(e)) => kabar(format!("LOG connect try {coba}: {e}")),
+                      Err(_) => kabar(format!("LOG connect try {coba}: timeout")),
+                  }
+                  tokio::time::sleep(Duration::from_secs(1)).await;
+              }
+              kabar("ERROR cannot reach the host. Check the code and make sure the host typed /ciroh.".into());
+          }
+
+          unsafe fn teks(p: *const c_char) -> String {
+              CStr::from_ptr(p).to_string_lossy().into_owned()
+          }
+
+          unsafe fn salin(s: &str, buf: *mut u8, cap: usize) -> i32 {
+              let n = s.len().min(cap);
+              std::ptr::copy_nonoverlapping(s.as_ptr(), buf, n);
+              n as i32
+          }
+
+          /// Jadi host. Kode dikirim lewat mp_iroh_poll sebagai "CODE xxxx".
+          #[no_mangle]
+          pub unsafe extern "C" fn mp_iroh_host(berkas_kode: *const c_char, port: u16) -> i32 {
+              if let Some(k) = KODE_HOST.lock().unwrap().clone() {
+                  kabar(format!("CODE {k}"));
+                  return 0;
+              }
+              let Ok(kode) = kode_tersimpan(&teks(berkas_kode)) else { return -1 };
+              *KODE_HOST.lock().unwrap() = Some(kode.clone());
+              let t = rt().spawn(async move {
+                  let Some(ep) = buka(kunci_dari_kode(&kode)).await else {
+                      *KODE_HOST.lock().unwrap() = None;
                       return;
-                  }
-                  tokio::select! {
-                      d = conn.read_datagram() => match d {
-                          Ok(d) => { let _ = conn.send_datagram(d); }
-                          Err(e) => { lapor(generasi, format!("friend left: {e}")); return; }
-                      },
-                      _ = tik.tick() => lapor(generasi, format!("HOST: {}", jalur(&conn))),
-                  }
-              }
-          }
-
-          async fn jadi_host(kode: String, generasi: u64) -> Result<(), String> {
-              let ep = buka(Some(kunci(&kode))).await?;
-              lapor(generasi, format!("host ready, code {kode}"));
-              while GEN.load(Ordering::SeqCst) == generasi {
-                  let Ok(masuk) = timeout(Duration::from_secs(1), ep.accept()).await else {
-                      continue;
                   };
-                  let Some(masuk) = masuk else { break };
-                  let Ok(menerima) = masuk.accept() else { continue };
-                  tokio::spawn(async move {
-                      if let Ok(conn) = menerima.await {
-                          layani(conn, generasi).await;
-                      }
-                  });
-              }
-              ep.close().await;
-              Ok(())
-          }
-
-          async fn gabung(kode: String, generasi: u64) -> Result<(), String> {
-              let ep = buka(None).await?;
-              lapor(generasi, "looking for host...".to_string());
-              let tujuan = EndpointAddr::new(kunci(&kode).public()).with_relay_url(default_ap_relay().url);
-              let conn = timeout(Duration::from_secs(30), ep.connect(tujuan, ALPN))
-                  .await
-                  .map_err(|_| "host not found (check the code)".to_string())?
-                  .map_err(|e| format!("connect failed: {e:#}"))?;
-
-              // kirim paket kecil 10x per detik (mirip game), ukur waktu pulang-pergi
-              let mulai = Instant::now();
-              let mut kirim = interval(Duration::from_millis(100));
-              let mut nomor: u64 = 0;
-              let mut menunggu: HashMap<u64, Instant> = HashMap::new();
-              let mut sampel: VecDeque<(Instant, u128)> = VecDeque::new();
-              let mut hilang: u64 = 0;
-
-              while GEN.load(Ordering::SeqCst) == generasi {
-                  tokio::select! {
-                      _ = kirim.tick() => {
-                          nomor += 1;
-                          menunggu.insert(nomor, Instant::now());
-                          let _ = conn.send_datagram(Bytes::copy_from_slice(&nomor.to_le_bytes()));
-                          let sebelum = menunggu.len();
-                          menunggu.retain(|_, t| t.elapsed() < Duration::from_secs(3));
-                          hilang += (sebelum - menunggu.len()) as u64;
-                          while sampel.front().is_some_and(|s| s.0.elapsed() > Duration::from_secs(10)) {
-                              sampel.pop_front();
+                  kabar(format!("CODE {kode}"));
+                  while let Some(masuk) = ep.accept().await {
+                      tokio::spawn(async move {
+                          let hasil = match masuk.await {
+                              Ok(conn) => layani_teman(conn, port).await,
+                              Err(e) => Err(e.to_string()),
+                          };
+                          if let Err(e) = hasil {
+                              kabar(format!("LOG friend connection failed: {e}"));
                           }
-                          if nomor % 10 == 0 {
-                              let akhir = sampel.back().map(|s| s.1).unwrap_or(0);
-                              let rata = sampel.iter().map(|s| s.1).sum::<u128>() / (sampel.len().max(1) as u128);
-                              let buruk = sampel.iter().map(|s| s.1).max().unwrap_or(0);
-                              lapor(generasi, format!(
-                                  "{} | ping {akhir} avg {rata} worst {buruk} ms | lost {hilang}/{nomor} | {}s",
-                                  jalur(&conn), mulai.elapsed().as_secs()
-                              ));
-                          }
-                      }
-                      d = conn.read_datagram() => match d {
-                          Ok(d) => {
-                              if let Ok(b) = <[u8; 8]>::try_from(&d[..]) {
-                                  if let Some(t) = menunggu.remove(&u64::from_le_bytes(b)) {
-                                      sampel.push_back((Instant::now(), t.elapsed().as_millis()));
-                                  }
-                              }
-                          }
-                          Err(e) => return Err(format!("disconnected: {e}")),
-                      },
-                  }
-              }
-              conn.close(0u32.into(), b"stop");
-              sleep(Duration::from_millis(200)).await;
-              ep.close().await;
-              Ok(())
-          }
-
-          unsafe fn mulai(kode: *const u8, panjang: usize, host: bool) {
-              let kode = unsafe { std::slice::from_raw_parts(kode, panjang) };
-              let kode = String::from_utf8_lossy(kode).to_string();
-              let generasi = GEN.fetch_add(1, Ordering::SeqCst) + 1;
-              lapor(generasi, "starting...".to_string());
-              rt().spawn(async move {
-                  let hasil = if host {
-                      jadi_host(kode, generasi).await
-                  } else {
-                      gabung(kode, generasi).await
-                  };
-                  if let Err(e) = hasil {
-                      lapor(generasi, e);
+                      });
                   }
               });
+              TUGAS.lock().unwrap().push(t.abort_handle());
+              0
           }
 
-          /// # Safety
-          /// `kode` harus menunjuk ke `panjang` byte.
-          #[unsafe(no_mangle)]
-          pub unsafe extern "C" fn tes_host(kode: *const u8, panjang: usize) {
-              unsafe { mulai(kode, panjang, true) }
+          /// Join: buka 127.0.0.1:port_lokal. -1 = kode salah, -2 = port dipakai, -3 = gagal buat kunci.
+          #[no_mangle]
+          pub unsafe extern "C" fn mp_iroh_join(kode: *const c_char, berkas_kunci: *const c_char, port_lokal: u16) -> i32 {
+              let kode = teks(kode).trim().to_lowercase();
+              if !kode_sah(&kode) {
+                  return -1;
+              }
+              *TUJUAN.lock().unwrap() = Some(SecretKey::from_bytes(&kunci_dari_kode(&kode)).public());
+              let mut pintu = PINTU.lock().unwrap();
+              if *pintu {
+                  return 0;
+              }
+              let Ok(dengar) = StdListener::bind((Ipv4Addr::LOCALHOST, port_lokal)) else { return -2 };
+              if dengar.set_nonblocking(true).is_err() {
+                  return -2;
+              }
+              let Ok(kunci) = kunci_perangkat(&teks(berkas_kunci)) else { return -3 };
+              *pintu = true;
+              let t = rt().spawn(async move {
+                  let Ok(dengar) = TcpListener::from_std(dengar) else {
+                      kabar("ERROR could not open the local port".into());
+                      return;
+                  };
+                  let Some(ep) = buka(kunci).await else { return };
+                  while let Ok((game, _)) = dengar.accept().await {
+                      tokio::spawn(sambung_host(ep.clone(), game));
+                  }
+              });
+              TUGAS.lock().unwrap().push(t.abort_handle());
+              0
           }
 
-          /// # Safety
-          /// `kode` harus menunjuk ke `panjang` byte.
-          #[unsafe(no_mangle)]
-          pub unsafe extern "C" fn tes_join(kode: *const u8, panjang: usize) {
-              unsafe { mulai(kode, panjang, false) }
+          #[no_mangle]
+          pub extern "C" fn mp_iroh_stop() {
+              for t in TUGAS.lock().unwrap().drain(..) {
+                  t.abort();
+              }
+              let daftar: Vec<Endpoint> = ENDPOINT.lock().unwrap().drain(..).collect();
+              for ep in daftar {
+                  rt().spawn(async move { ep.close().await });
+              }
+              *KONEKSI.lock().unwrap() = None;
+              *KODE_HOST.lock().unwrap() = None;
+              *PINTU.lock().unwrap() = false;
           }
 
-          #[unsafe(no_mangl
+          /// Ambil satu pesan. Mengembalikan panjangnya, 0 kalau kosong.
+          #[no_mangle]
+          pub unsafe extern "C" fn mp_iroh_poll(buf: *mut u8, cap: usize) -> i32 {
+              match PESAN.lock().unwrap().pop_front() {
+                  Some(s) => salin(&s, buf, cap),
+                  None => 0,
+              }
+          }
+
+          /// "DIRECT 35 ms" atau "RELAY 120 ms" (untuk /ping di HP yang join).
+          #[no_mangle]
+          pub unsafe extern "C" fn mp_iroh_path(buf: *mut u8, cap: usize) -> i32 {
+              let mut hasil = String::from("not connected");
+              if let Some(conn) = KONEKSI.lock().unwrap().as_ref() {
+                  if conn.close_reason().is_none() {
+                      hasil = String::from("unknown");
+                      let daftar = conn.paths();
+                      for p in daftar.iter() {
+                          if p.is_selected() {
+                              let jenis = if p.is_relay() { "RELAY" } else { "DIRECT" };
+                              hasil = format!("{jenis} {} ms", p.rtt().as_millis());
+                          }
+                      }
+                  }
+              }
+              salin(&hasil, buf, cap)
+          }
+          RUST
+      - name: Siapkan Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+      - name: Compile
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo ndk -t arm64-v8a --platform 24 -o out build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libiroh-arm64
+          path: out/
