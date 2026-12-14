@@ -1,0 +1,230 @@
+name: build-iroh-arm64
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tulis source
+        run: |
+          mkdir -p tesiroh/src
+          cat > tesiroh/Cargo.toml <<'EOF_CARGO'
+          [package]
+          name = "tesiroh"
+          version = "0.1.0"
+          edition = "2024"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "portmapper"] }
+          tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+          blake3 = "1"
+          bytes = "1"
+
+          [profile.release]
+          opt-level = "s"
+          lto = true
+          strip = true
+          EOF_CARGO
+          cat > tesiroh/src/lib.rs <<'EOF_RUST'
+          use std::collections::{HashMap, VecDeque};
+          use std::sync::atomic::{AtomicU64, Ordering};
+          use std::sync::{Mutex, OnceLock};
+          use std::time::{Duration, Instant};
+
+          use bytes::Bytes;
+          use iroh::{
+              Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey, defaults::prod::default_ap_relay,
+              dns::DnsResolver, endpoint::Connection, endpoint::presets,
+          };
+          use tokio::runtime::Runtime;
+          use tokio::time::{interval, sleep, timeout};
+
+          const ALPN: &[u8] = b"mp-tes-iroh/1";
+
+          static RT: OnceLock<Runtime> = OnceLock::new();
+          static STATUS: Mutex<String> = Mutex::new(String::new());
+          // naik setiap start/stop, supaya tugas lama berhenti
+          static GEN: AtomicU64 = AtomicU64::new(0);
+
+          fn rt() -> &'static Runtime {
+              RT.get_or_init(|| {
+                  tokio::runtime::Builder::new_multi_thread()
+                      .worker_threads(2)
+                      .enable_all()
+                      .build()
+                      .expect("runtime")
+              })
+          }
+
+          fn lapor(generasi: u64, teks: String) {
+              if GEN.load(Ordering::SeqCst) != generasi {
+                  return;
+              }
+              if let Ok(mut s) = STATUS.lock() {
+                  *s = teks;
+              }
+          }
+
+          fn kunci(kode: &str) -> SecretKey {
+              SecretKey::from_bytes(&blake3::derive_key("mp-tes-iroh v1", kode.as_bytes()))
+          }
+
+          async fn buka(kunci_host: Option<SecretKey>) -> Result<Endpoint, String> {
+              // Android: library yang dimuat manual tidak bisa membaca DNS sistem
+              let dns = DnsResolver::with_nameserver("8.8.8.8:53".parse().expect("dns"));
+              let mut b = Endpoint::builder(presets::Minimal)
+                  .alpns(vec![ALPN.to_vec()])
+                  .relay_mode(RelayMode::Custom(RelayMap::from(default_ap_relay())))
+                  .dns_resolver(dns);
+              if let Some(k) = kunci_host {
+                  b = b.secret_key(k);
+              }
+              let ep = b.bind().await.map_err(|e| format!("bind failed: {e:#}"))?;
+              timeout(Duration::from_secs(30), ep.online())
+                  .await
+                  .map_err(|_| "cannot reach Singapore relay".to_string())?;
+              Ok(ep)
+          }
+
+          fn jalur(conn: &Connection) -> String {
+              let paths = conn.paths();
+              for p in paths.iter() {
+                  if p.is_selected() {
+                      let nama = if p.is_ip() { "DIRECT" } else { "RELAY" };
+                      return format!("{nama} (path {} ms)", p.rtt().as_millis());
+                  }
+              }
+              "path unknown".to_string()
+          }
+
+          async fn layani(conn: Connection, generasi: u64) {
+              let mut tik = interval(Duration::from_secs(1));
+              loop {
+                  if GEN.load(Ordering::SeqCst) != generasi {
+                      conn.close(0u32.into(), b"stop");
+                      return;
+                  }
+                  tokio::select! {
+                      d = conn.read_datagram() => match d {
+                          Ok(d) => { let _ = conn.send_datagram(d); }
+                          Err(e) => { lapor(generasi, format!("friend left: {e}")); return; }
+                      },
+                      _ = tik.tick() => lapor(generasi, format!("HOST: {}", jalur(&conn))),
+                  }
+              }
+          }
+
+          async fn jadi_host(kode: String, generasi: u64) -> Result<(), String> {
+              let ep = buka(Some(kunci(&kode))).await?;
+              lapor(generasi, format!("host ready, code {kode}"));
+              while GEN.load(Ordering::SeqCst) == generasi {
+                  let Ok(masuk) = timeout(Duration::from_secs(1), ep.accept()).await else {
+                      continue;
+                  };
+                  let Some(masuk) = masuk else { break };
+                  let Ok(menerima) = masuk.accept() else { continue };
+                  tokio::spawn(async move {
+                      if let Ok(conn) = menerima.await {
+                          layani(conn, generasi).await;
+                      }
+                  });
+              }
+              ep.close().await;
+              Ok(())
+          }
+
+          async fn gabung(kode: String, generasi: u64) -> Result<(), String> {
+              let ep = buka(None).await?;
+              lapor(generasi, "looking for host...".to_string());
+              let tujuan = EndpointAddr::new(kunci(&kode).public()).with_relay_url(default_ap_relay().url);
+              let conn = timeout(Duration::from_secs(30), ep.connect(tujuan, ALPN))
+                  .await
+                  .map_err(|_| "host not found (check the code)".to_string())?
+                  .map_err(|e| format!("connect failed: {e:#}"))?;
+
+              // kirim paket kecil 10x per detik (mirip game), ukur waktu pulang-pergi
+              let mulai = Instant::now();
+              let mut kirim = interval(Duration::from_millis(100));
+              let mut nomor: u64 = 0;
+              let mut menunggu: HashMap<u64, Instant> = HashMap::new();
+              let mut sampel: VecDeque<(Instant, u128)> = VecDeque::new();
+              let mut hilang: u64 = 0;
+
+              while GEN.load(Ordering::SeqCst) == generasi {
+                  tokio::select! {
+                      _ = kirim.tick() => {
+                          nomor += 1;
+                          menunggu.insert(nomor, Instant::now());
+                          let _ = conn.send_datagram(Bytes::copy_from_slice(&nomor.to_le_bytes()));
+                          let sebelum = menunggu.len();
+                          menunggu.retain(|_, t| t.elapsed() < Duration::from_secs(3));
+                          hilang += (sebelum - menunggu.len()) as u64;
+                          while sampel.front().is_some_and(|s| s.0.elapsed() > Duration::from_secs(10)) {
+                              sampel.pop_front();
+                          }
+                          if nomor % 10 == 0 {
+                              let akhir = sampel.back().map(|s| s.1).unwrap_or(0);
+                              let rata = sampel.iter().map(|s| s.1).sum::<u128>() / (sampel.len().max(1) as u128);
+                              let buruk = sampel.iter().map(|s| s.1).max().unwrap_or(0);
+                              lapor(generasi, format!(
+                                  "{} | ping {akhir} avg {rata} worst {buruk} ms | lost {hilang}/{nomor} | {}s",
+                                  jalur(&conn), mulai.elapsed().as_secs()
+                              ));
+                          }
+                      }
+                      d = conn.read_datagram() => match d {
+                          Ok(d) => {
+                              if let Ok(b) = <[u8; 8]>::try_from(&d[..]) {
+                                  if let Some(t) = menunggu.remove(&u64::from_le_bytes(b)) {
+                                      sampel.push_back((Instant::now(), t.elapsed().as_millis()));
+                                  }
+                              }
+                          }
+                          Err(e) => return Err(format!("disconnected: {e}")),
+                      },
+                  }
+              }
+              conn.close(0u32.into(), b"stop");
+              sleep(Duration::from_millis(200)).await;
+              ep.close().await;
+              Ok(())
+          }
+
+          unsafe fn mulai(kode: *const u8, panjang: usize, host: bool) {
+              let kode = unsafe { std::slice::from_raw_parts(kode, panjang) };
+              let kode = String::from_utf8_lossy(kode).to_string();
+              let generasi = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+              lapor(generasi, "starting...".to_string());
+              rt().spawn(async move {
+                  let hasil = if host {
+                      jadi_host(kode, generasi).await
+                  } else {
+                      gabung(kode, generasi).await
+                  };
+                  if let Err(e) = hasil {
+                      lapor(generasi, e);
+                  }
+              });
+          }
+
+          /// # Safety
+          /// `kode` harus menunjuk ke `panjang` byte.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn tes_host(kode: *const u8, panjang: usize) {
+              unsafe { mulai(kode, panjang, true) }
+          }
+
+          /// # Safety
+          /// `kode` harus menunjuk ke `panjang` byte.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn tes_join(kode: *const u8, panjang: usize) {
+              unsafe { mulai(kode, panjang, false) }
+          }
+
+          #[unsafe(no_mangl
