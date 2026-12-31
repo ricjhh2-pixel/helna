@@ -1,0 +1,31 @@
+name: Render Animasi
+
+on:
+  workflow_dispatch: # Agar bisa dijalankan manual lewat tombol di HP
+
+jobs:
+  build-animation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # Maksimal 6 jam nonstop
+
+    steps:
+      - name: Ambil file dari repo
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg & Chromium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg chromium-browser
+
+      - name: Jalankan Skrip Render
+        run: |
+          # Ganti baris di bawah ini dengan perintah render animasi kamu
+          python3 render.py
+
+      - name: Simpan Hasil Video (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-animasi
+          path: |
+            *.mp4
+            *.wav
